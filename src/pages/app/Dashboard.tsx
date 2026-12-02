@@ -175,10 +175,14 @@ export default function Dashboard() {
     return <StudentPortal />;
   }
 
-  const handleConfirmReset = () => {
-    resetDemoData();
-    resetDemoAccounts();
+  const handleConfirmReset = async () => {
+    const res = await resetDemoData();
+    await resetDemoAccounts();
     setIsResetModalOpen(false);
+    if (!res.ok) {
+      showToast(res.error || 'Gagal mereset data demo ke Supabase.', 'error');
+      return;
+    }
     showToast('Data demo (90 siswa, stok obat, kunjungan & akun) berhasil dikembalikan.');
   };
 
@@ -433,14 +437,18 @@ export default function Dashboard() {
                           {rep.status === 'Menunggu' && (
                             <button
                               type="button"
-                              onClick={() => {
-                                updateSelfReportStatus(rep.id, 'Diproses', {
+                              onClick={async () => {
+                                const res = await updateSelfReportStatus(rep.id, 'Diproses', {
                                   staffName: account?.fullName || 'Petugas UKS',
                                   uksStatus: 'Sedang Ditangani',
                                 });
-                                showToast(
-                                  `Laporan ${rep.studentName} sedang ditangani & disinkronkan ke Portal Siswa.`
-                                );
+                                if (res.ok) {
+                                  showToast(
+                                    `Laporan ${rep.studentName} sedang ditangani & disinkronkan ke Portal Siswa.`
+                                  );
+                                } else {
+                                  showToast(res.error || 'Gagal memperbarui status keluhan', 'error');
+                                }
                               }}
                               className="px-3 py-1.5 rounded-lg bg-[#0F172A] text-white text-xs font-bold hover:bg-slate-800"
                             >
@@ -474,14 +482,18 @@ export default function Dashboard() {
                           </button>
                           <button
                             type="button"
-                            onClick={() => {
-                              updateSelfReportStatus(rep.id, 'Selesai', {
+                            onClick={async () => {
+                              const res = await updateSelfReportStatus(rep.id, 'Selesai', {
                                 staffName: account?.fullName || 'Petugas UKS',
                                 uksStatus: 'Selesai',
                               });
-                              showToast(
-                                `Laporan ${rep.studentName} ditandai selesai & diperbarui di Portal Siswa.`
-                              );
+                              if (res.ok) {
+                                showToast(
+                                  `Laporan ${rep.studentName} ditandai selesai & diperbarui di Portal Siswa.`
+                                );
+                              } else {
+                                showToast(res.error || 'Gagal menyelesaikan keluhan', 'error');
+                              }
                             }}
                             className="px-3 py-1.5 rounded-lg bg-brand-50 text-[#059669] border border-brand-200 text-xs font-bold hover:bg-brand-100 inline-flex items-center gap-1"
                           >
@@ -746,7 +758,7 @@ export default function Dashboard() {
             </div>
 
             <form
-              onSubmit={(e) => {
+              onSubmit={async (e) => {
                 e.preventDefault();
                 const selectedMed = medicines.find((m) => m.id === processForm.medicineId);
                 if (selectedMed && processForm.medicineQty > selectedMed.stock) {
@@ -762,7 +774,7 @@ export default function Dashboard() {
                     }`
                   : processForm.medicationNote.trim() || undefined;
 
-                updateSelfReportStatus(processingReport.id, processForm.reportStatus, {
+                const res = await updateSelfReportStatus(processingReport.id, processForm.reportStatus, {
                   staffName: account?.fullName || 'Petugas UKS',
                   uksStatus: processForm.uksStatus,
                   temperature: processForm.temperature,
@@ -773,6 +785,11 @@ export default function Dashboard() {
                   medicineQty: selectedMed ? processForm.medicineQty : undefined,
                   conditionNotes: processForm.conditionNotes,
                 });
+
+                if (!res.ok) {
+                  showToast(res.error || 'Gagal menyimpan penanganan ke Supabase', 'error');
+                  return;
+                }
 
                 showToast(
                   `Penanganan ${processingReport.studentName} disimpan & tersinkron ke riwayat siswa.`

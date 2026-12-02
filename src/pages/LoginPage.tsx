@@ -52,7 +52,7 @@ export default function LoginPage() {
   });
 
   const navigate = useNavigate();
-  const { user, loading: authLoading, signInWithIdentifier, createAccount } = useAuth();
+  const { user, loading: authLoading, supabaseConfigured, signInWithIdentifier, createAccount } = useAuth();
   const { ensureStudentForAccount } = useUksData();
 
   useEffect(() => {
@@ -129,7 +129,7 @@ export default function LoginPage() {
       }
 
       if (result.account.role === 'siswa') {
-        ensureStudentForAccount({
+        await ensureStudentForAccount({
           nis: result.account.username,
           fullName: result.account.fullName,
           phone: result.account.phone,
@@ -252,6 +252,16 @@ export default function LoginPage() {
               </motion.div>
             )}
           </AnimatePresence>
+
+          {!supabaseConfigured && (
+            <div className="mb-5 p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 font-semibold flex items-start gap-2.5">
+              <AlertCircle size={16} className="text-amber-600 shrink-0 mt-0.5" />
+              <span>
+                Konfigurasi <span className="font-mono">VITE_SUPABASE_URL</span> &{' '}
+                <span className="font-mono">VITE_SUPABASE_ANON_KEY</span> belum diisi. Mode pratinjau berjalan sementara di memori browser.
+              </span>
+            </div>
+          )}
 
           {activeTab === 'login' ? (
             <div className="space-y-6">

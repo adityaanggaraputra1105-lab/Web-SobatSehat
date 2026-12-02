@@ -1,19 +1,20 @@
 import React, { useState, useEffect, createContext, useContext, useCallback } from 'react';
-import { supabase } from '../lib/supabase';
+import { supabase, isSupabaseConfigured } from '../lib/supabase';
 import { AccountUser, UserRole } from '../types/uks';
-import { MOCK_STUDENTS } from '../data/mockStudents';
-import { apiRequest, setInMemoryAuthToken } from '../lib/apiClient';
+import {
+  buildDefaultAccounts,
+  clearLegacyLocalDatabaseKeys,
+  ensureInitialSeed,
+  mapAccountFromRow,
+  mapAccountToRow,
+  SESSION_STORAGE_KEY,
+} from '../lib/supabaseSync';
 import {
   hashPassword,
   normalizeIdentifier,
   normalizePhone,
   SCHOOL_ACCESS_CODE,
 } from '../utils/authCrypto';
-
-const ACCOUNTS_STORAGE_KEY = 'sanaschola_accounts_v2';
-const SESSION_STORAGE_KEY = 'sanaschola_active_session_v2';
-
-export type BackendMode = 'local' | 'postgres';
 
 export interface AppUserShape {
   id: string;
@@ -50,7 +51,7 @@ interface AuthContextType {
   account: AccountUser | null;
   role: UserRole | null;
   accounts: AccountUser[];
-  backendMode: BackendMode;
+  supabaseConfigured: boolean;
   loading: boolean;
   signInWithIdentifier: (identifier: string, password: string) => Promise<AccountActionResult>;
   createAccount: (input: CreateAccountInput) => Promise<AccountActionResult>;
@@ -63,124 +64,12 @@ interface AuthContextType {
   resetAccountPassword: (id: string, newPassword: string) => Promise<AccountActionResult>;
   deleteAccount: (id: string) => Promise<AccountActionResult>;
   setAccountsFromServer: (list: AccountUser[]) => void;
-  refreshAccounts: () => void;
-  resetDemoAccounts: () => void;
+  refreshAccounts: () => Promise<void>;
+  resetDemoAccounts: () => Promise<void>;
   signOut: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
-
-function buildDefaultAccounts(): AccountUser[] {
-  const adminHash = hashPassword('AdminUKS2026');
-  const petugasHash = hashPassword('PetugasUKS2026');
-  const siswaHash = hashPassword('Siswa2026');
-  const baseDate = new Date(Date.now() - 30 * 86400000).toISOString();
-
-  const staffAndAdmin: AccountUser[] = [
-    {
-      id: 'acc-admin-1',
-      fullName: 'Dr. Hendra Wijaya',
-      username: 'admin.uks',
-      email: 'admin@sanaschola.id',
-      phone: '081234567890',
-      role: 'admin',
-      passwordHash: adminHash,
-      piketDays: ['Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat'],
-      status: 'aktif',
-      createdAt: baseDate,
-    },
-    {
-      id: 'acc-admin-2',
-      fullName: 'Dra. Ratna Sari, M.Pd',
-      username: 'ratna.admin',
-      email: 'ratna@sanaschola.id',
-      phone: '081223344556',
-      role: 'admin',
-      passwordHash: adminHash,
-      piketDays: ['Senin', 'Kamis'],
-      status: 'aktif',
-      createdAt: baseDate,
-    },
-    {
-      id: 'acc-petugas-1',
-      fullName: 'Siti Aminah, S.Kep',
-      username: 'petugas.uks',
-      email: 'petugas@sanaschola.id',
-      phone: '081398765432',
-      role: 'petugas',
-      passwordHash: petugasHash,
-      piketDays: ['Senin', 'Rabu', 'Jumat'],
-      status: 'aktif',
-      createdAt: baseDate,
-    },
-    {
-      id: 'acc-petugas-2',
-      fullName: 'Budi Santoso, S.Pd',
-      username: 'budi.uks',
-      email: 'budi.uks@sanaschola.id',
-      phone: '081566778899',
-      role: 'petugas',
-      passwordHash: petugasHash,
-      piketDays: ['Selasa', 'Kamis'],
-      status: 'aktif',
-      createdAt: baseDate,
-    },
-    {
-      id: 'acc-petugas-3',
-      fullName: 'Ns. Maya Kusuma',
-      username: 'maya.uks',
-      email: 'maya.uks@sanaschola.id',
-      phone: '081711223344',
-      role: 'petugas',
-      passwordHash: petugasHash,
-      piketDays: ['Senin', 'Selasa', 'Jumat'],
-      status: 'aktif',
-      createdAt: baseDate,
-    },
-  ];
-
-  const studentAccounts: AccountUser[] = MOCK_STUDENTS.map((stu, idx) => ({
-    id: `acc-${stu.nis}`,
-    fullName: stu.fullName,
-    username: stu.nis,
-    nis: stu.nis,
-    email:
-      idx === 0
-        ? 'raka.pratama@siswa.sanaschola.id'
-        : idx === 1
-        ? 'nadia.putri@siswa.sanaschola.id'
-        : `${stu.nis}@siswa.sanaschola.id`,
-    phone: stu.guardianPhone,
-    role: 'siswa',
-    passwordHash: siswaHash,
-    status: 'aktif',
-    createdAt: baseDate,
-  }));
-
-  return [...staffAndAdmin, ...studentAccounts];
-}
-
-function loadAccountsFromStorage(): AccountUser[] {
-  try {
-    const raw = localStorage.getItem(ACCOUNTS_STORAGE_KEY);
-    if (!raw) {
-      const defaults = buildDefaultAccounts();
-      localStorage.setItem(ACCOUNTS_STORAGE_KEY, JSON.stringify(defaults));
-      return defaults;
-    }
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed) || parsed.length === 0) {
-      const defaults = buildDefaultAccounts();
-      localStorage.setItem(ACCOUNTS_STORAGE_KEY, JSON.stringify(defaults));
-      return defaults;
-    }
-    return parsed;
-  } catch {
-    const defaults = buildDefaultAccounts();
-    localStorage.setItem(ACCOUNTS_STORAGE_KEY, JSON.stringify(defaults));
-    return defaults;
-  }
-}
 
 function toAppUserShape(acc: AccountUser): AppUserShape {
   return {
@@ -196,96 +85,120 @@ function toAppUserShape(acc: AccountUser): AppUserShape {
   };
 }
 
+function readStoredSessionId(): string | null {
+  try {
+    const raw = localStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return typeof parsed?.accountId === 'string' && parsed.accountId ? parsed.accountId : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredSessionId(accountId: string | null): void {
+  try {
+    if (!accountId) {
+      localStorage.removeItem(SESSION_STORAGE_KEY);
+    } else {
+      localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({ accountId }));
+    }
+  } catch {
+    // Ignore storage quota / privacy restrictions
+  }
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [backendMode, setBackendMode] = useState<BackendMode>('local');
-  const [accounts, setAccounts] = useState<AccountUser[]>(() => loadAccountsFromStorage());
+  const [accounts, setAccounts] = useState<AccountUser[]>(() =>
+    isSupabaseConfigured ? [] : buildDefaultAccounts()
+  );
   const [account, setAccount] = useState<AccountUser | null>(null);
   const [loading, setLoading] = useState(true);
 
-  const persistLocalAccounts = (next: AccountUser[]) => {
-    setAccounts(next);
-    try {
-      localStorage.setItem(ACCOUNTS_STORAGE_KEY, JSON.stringify(next));
-    } catch (e) {
-      console.error('Failed persisting accounts:', e);
+  const fetchAccountsFromSupabase = useCallback(async (): Promise<AccountUser[] | null> => {
+    if (!isSupabaseConfigured) return null;
+    const { data, error } = await supabase
+      .from('accounts')
+      .select('*')
+      .order('created_at', { ascending: false });
+
+    if (error) {
+      console.error('Gagal memuat tabel accounts dari Supabase:', error.message);
+      return null;
     }
-  };
+
+    const mapped = (data || []).map(mapAccountFromRow);
+    setAccounts(mapped);
+    return mapped;
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
 
     async function initAuth() {
-      try {
-        const res = await apiRequest<{
-          databaseConfigured?: boolean;
-          authenticated?: boolean;
-          token?: string;
-          account?: AccountUser;
-        }>('/api/auth/session');
+      clearLegacyLocalDatabaseKeys();
+      const storedSessionId = readStoredSessionId();
 
-        if (!cancelled && res.data?.databaseConfigured) {
-          setBackendMode('postgres');
-          if (res.data.authenticated && res.data.token && res.data.account) {
-            setInMemoryAuthToken(res.data.token);
-            setAccount(res.data.account);
-            setAccounts([res.data.account]);
-          } else {
-            setInMemoryAuthToken(null);
-            setAccount(null);
-            setAccounts([]);
+      if (!isSupabaseConfigured) {
+        const defaults = buildDefaultAccounts();
+        if (!cancelled) {
+          setAccounts(defaults);
+          if (storedSessionId) {
+            const matched = defaults.find((a) => a.id === storedSessionId && a.status === 'aktif');
+            if (matched) {
+              setAccount(matched);
+            } else {
+              writeStoredSessionId(null);
+            }
           }
           setLoading(false);
-          return;
         }
-      } catch {
-        // Fallback smoothly to localStorage preview mode
+        return;
       }
 
-      if (cancelled) return;
-      setBackendMode('local');
       try {
-        const localAccs = loadAccountsFromStorage();
-        setAccounts(localAccs);
-        const rawSession = localStorage.getItem(SESSION_STORAGE_KEY);
-        if (rawSession) {
-          const parsed = JSON.parse(rawSession);
-          const found = localAccs.find((a) => a.id === parsed.accountId && a.status === 'aktif');
-          if (found) {
-            setAccount(found);
+        await ensureInitialSeed();
+        const remoteAccounts = await fetchAccountsFromSupabase();
+        if (cancelled) return;
+
+        if (storedSessionId && remoteAccounts) {
+          const matched = remoteAccounts.find(
+            (a) => a.id === storedSessionId && a.status === 'aktif'
+          );
+          if (matched) {
+            setAccount(matched);
           } else {
-            localStorage.removeItem(SESSION_STORAGE_KEY);
+            writeStoredSessionId(null);
           }
         }
-      } catch {
-        localStorage.removeItem(SESSION_STORAGE_KEY);
+      } catch (err) {
+        console.error('Supabase initAuth error:', err);
       } finally {
         if (!cancelled) setLoading(false);
       }
     }
 
-    initAuth();
+    void initAuth();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [fetchAccountsFromSupabase]);
 
-  // Multi-tab sync for localStorage preview mode
+  // Keep active account object synced when accounts table updates via Realtime / Admin edit
   useEffect(() => {
-    if (backendMode !== 'local') return;
-    const handleStorage = (event: StorageEvent) => {
-      if (!event.key || event.key === ACCOUNTS_STORAGE_KEY) {
-        setAccounts(loadAccountsFromStorage());
-      }
-    };
-    window.addEventListener('storage', handleStorage);
-    return () => window.removeEventListener('storage', handleStorage);
-  }, [backendMode]);
-
-  // Keep active account synced if updated by Admin
-  useEffect(() => {
-    if (account) {
-      const latest = accounts.find((a) => a.id === account.id);
-      if (latest && latest !== account) {
+    if (!account) return;
+    const latest = accounts.find((a) => a.id === account.id);
+    if (latest) {
+      if (latest.status !== 'aktif') {
+        setAccount(null);
+        writeStoredSessionId(null);
+      } else if (
+        latest.fullName !== account.fullName ||
+        latest.role !== account.role ||
+        latest.username !== account.username ||
+        latest.email !== account.email ||
+        latest.phone !== account.phone
+      ) {
         setAccount(latest);
       }
     }
@@ -294,6 +207,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const setAccountsFromServer = useCallback((list: AccountUser[]) => {
     setAccounts(list);
   }, []);
+
+  const refreshAccounts = useCallback(async () => {
+    if (!isSupabaseConfigured) return;
+    await fetchAccountsFromSupabase();
+  }, [fetchAccountsFromSupabase]);
 
   const signInWithIdentifier = async (
     identifier: string,
@@ -304,33 +222,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return { ok: false, error: 'Masukkan Email / No. Telepon / Username / NIS serta kata sandi.' };
     }
 
-    if (backendMode === 'postgres') {
-      const res = await apiRequest<{
-        ok: boolean;
-        error?: string;
-        token?: string;
-        account?: AccountUser;
-      }>('/api/auth/login', {
-        method: 'POST',
-        body: JSON.stringify({ identifier: rawId, password }),
-      });
-
-      if (!res.ok || !res.data.account || !res.data.token) {
+    let pool = accounts;
+    if (isSupabaseConfigured) {
+      await ensureInitialSeed();
+      const fresh = await fetchAccountsFromSupabase();
+      if (!fresh) {
         return {
           ok: false,
-          error: res.data?.error || 'Gagal masuk. Periksa kembali kredensial Anda.',
+          error: 'Gagal terhubung ke database Supabase. Periksa koneksi internet dan skema tabel.',
         };
       }
-
-      setInMemoryAuthToken(res.data.token);
-      setAccount(res.data.account);
-      return { ok: true, account: res.data.account };
+      pool = fresh;
     }
 
     const normId = normalizeIdentifier(rawId);
     const normPhone = normalizePhone(rawId);
 
-    const matched = accounts.find((acc) => {
+    const matched = pool.find((acc) => {
       if (acc.username.toLowerCase() === normId) return true;
       if (acc.nis && acc.nis.toLowerCase() === normId) return true;
       if (acc.email && acc.email.toLowerCase() === normId) return true;
@@ -338,76 +246,28 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return false;
     });
 
-    if (matched) {
-      if (matched.status !== 'aktif') {
-        return { ok: false, error: 'Akun ini sedang dinonaktifkan oleh Administrator.' };
-      }
-      const hashedInput = hashPassword(password);
-      if (matched.passwordHash !== hashedInput) {
-        return { ok: false, error: 'Kata sandi tidak sesuai. Periksa kembali dan coba lagi.' };
-      }
-      setAccount(matched);
-      localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({ accountId: matched.id }));
-      return { ok: true, account: matched };
+    if (!matched) {
+      return {
+        ok: false,
+        error: 'Akun tidak ditemukan. Pastikan Email, No. Telepon, atau Username / NIS sudah terdaftar.',
+      };
     }
 
-    // Optional fallback: try Supabase Auth if external Supabase keys are configured
-    if (rawId.includes('@')) {
-      try {
-        const { data, error } = await supabase.auth.signInWithPassword({
-          email: rawId,
-          password,
-        });
-        if (!error && data.user) {
-          const extRole: UserRole = data.user.email?.endsWith('@student.sanaschola.id')
-            ? 'siswa'
-            : 'petugas';
-          const syncedAccount: AccountUser = {
-            id: data.user.id,
-            fullName: data.user.user_metadata?.full_name || rawId.split('@')[0],
-            username: rawId.split('@')[0],
-            email: data.user.email || rawId,
-            role: extRole,
-            passwordHash: hashPassword(password),
-            status: 'aktif',
-            createdAt: new Date().toISOString(),
-          };
-          const next = [syncedAccount, ...accounts];
-          persistLocalAccounts(next);
-          setAccount(syncedAccount);
-          localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({ accountId: syncedAccount.id }));
-          return { ok: true, account: syncedAccount };
-        }
-      } catch {
-        // Ignore unconfigured Supabase client errors
-      }
+    if (matched.status !== 'aktif') {
+      return { ok: false, error: 'Akun ini sedang dinonaktifkan oleh Administrator.' };
     }
 
-    return {
-      ok: false,
-      error: 'Akun tidak ditemukan. Pastikan Email, No. Telepon, atau Username / NIS sudah terdaftar.',
-    };
+    const hashedInput = hashPassword(password);
+    if (matched.passwordHash !== hashedInput) {
+      return { ok: false, error: 'Kata sandi tidak sesuai. Periksa kembali dan coba lagi.' };
+    }
+
+    setAccount(matched);
+    writeStoredSessionId(matched.id);
+    return { ok: true, account: matched };
   };
 
   const createAccount = async (input: CreateAccountInput): Promise<AccountActionResult> => {
-    if (backendMode === 'postgres') {
-      const endpoint = input.requireAccessCode ? '/api/auth/register' : '/api/accounts';
-      const res = await apiRequest<{ ok: boolean; error?: string; account?: AccountUser }>(
-        endpoint,
-        {
-          method: 'POST',
-          body: JSON.stringify(input),
-        }
-      );
-      if (!res.ok || !res.data.account) {
-        return { ok: false, error: res.data?.error || 'Gagal membuat akun baru.' };
-      }
-      if (!input.requireAccessCode) {
-        setAccounts((prev) => [res.data.account!, ...prev]);
-      }
-      return { ok: true, account: res.data.account };
-    }
-
     const fullName = input.fullName.trim();
     const username = input.username.trim();
     const email = input.email?.trim() || '';
@@ -443,11 +303,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     }
 
+    let pool = accounts;
+    if (isSupabaseConfigured) {
+      const fresh = await fetchAccountsFromSupabase();
+      if (fresh) pool = fresh;
+    }
+
     const normUsername = normalizeIdentifier(username);
     const normEmail = normalizeIdentifier(email);
     const normPhone = normalizePhone(phone);
 
-    const dupUsername = accounts.some(
+    const dupUsername = pool.some(
       (a) =>
         a.username.toLowerCase() === normUsername ||
         (a.nis && a.nis.toLowerCase() === normUsername)
@@ -457,14 +323,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     if (normEmail) {
-      const dupEmail = accounts.some((a) => a.email && a.email.toLowerCase() === normEmail);
+      const dupEmail = pool.some((a) => a.email && a.email.toLowerCase() === normEmail);
       if (dupEmail) {
         return { ok: false, error: `Email "${email}" sudah terdaftar pada akun lain.` };
       }
     }
 
     if (normPhone) {
-      const dupPhone = accounts.some((a) => a.phone && normalizePhone(a.phone) === normPhone);
+      const dupPhone = pool.some((a) => a.phone && normalizePhone(a.phone) === normPhone);
       if (dupPhone) {
         return { ok: false, error: `Nomor telepon "${phone}" sudah terdaftar pada akun lain.` };
       }
@@ -487,8 +353,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       createdAt: new Date().toISOString(),
     };
 
-    const next = [newAccount, ...accounts];
-    persistLocalAccounts(next);
+    if (isSupabaseConfigured) {
+      const { data, error } = await supabase
+        .from('accounts')
+        .insert(mapAccountToRow(newAccount))
+        .select('*')
+        .single();
+
+      if (error) {
+        return { ok: false, error: `Gagal menyimpan akun ke Supabase: ${error.message}` };
+      }
+
+      const saved = mapAccountFromRow(data);
+      setAccounts((prev) => [saved, ...prev.filter((a) => a.id !== saved.id)]);
+      return { ok: true, account: saved };
+    }
+
+    setAccounts((prev) => [newAccount, ...prev]);
     return { ok: true, account: newAccount };
   };
 
@@ -498,22 +379,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       Pick<AccountUser, 'fullName' | 'username' | 'email' | 'phone' | 'role' | 'piketDays' | 'status'>
     >
   ): Promise<AccountActionResult> => {
-    if (backendMode === 'postgres') {
-      const res = await apiRequest<{ ok: boolean; error?: string; account?: AccountUser }>(
-        `/api/accounts/${encodeURIComponent(id)}`,
-        {
-          method: 'PATCH',
-          body: JSON.stringify(updates),
-        }
-      );
-      if (!res.ok || !res.data.account) {
-        return { ok: false, error: res.data?.error || 'Gagal memperbarui akun.' };
-      }
-      setAccounts((prev) => prev.map((a) => (a.id === id ? res.data.account! : a)));
-      return { ok: true, account: res.data.account };
+    let pool = accounts;
+    if (isSupabaseConfigured) {
+      const fresh = await fetchAccountsFromSupabase();
+      if (fresh) pool = fresh;
     }
 
-    const target = accounts.find((a) => a.id === id);
+    const target = pool.find((a) => a.id === id);
     if (!target) return { ok: false, error: 'Akun tidak ditemukan.' };
 
     const nextUsername = updates.username !== undefined ? updates.username.trim() : target.username;
@@ -526,7 +398,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     if (
-      accounts.some(
+      pool.some(
         (a) =>
           a.id !== id &&
           (a.username.toLowerCase() === nextUsername.toLowerCase() ||
@@ -538,31 +410,57 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     if (
       nextEmail &&
-      accounts.some((a) => a.id !== id && a.email && a.email.toLowerCase() === nextEmail.toLowerCase())
+      pool.some((a) => a.id !== id && a.email && a.email.toLowerCase() === nextEmail.toLowerCase())
     ) {
       return { ok: false, error: `Email "${nextEmail}" sudah digunakan akun lain.` };
     }
 
     if (
       nextPhone &&
-      accounts.some(
+      pool.some(
         (a) => a.id !== id && a.phone && normalizePhone(a.phone) === normalizePhone(nextPhone)
       )
     ) {
       return { ok: false, error: `No. Telepon "${nextPhone}" sudah digunakan akun lain.` };
     }
 
+    const nextRole = updates.role || target.role;
     const updatedAccount: AccountUser = {
       ...target,
       ...updates,
       username: nextUsername,
-      nis: (updates.role || target.role) === 'siswa' ? nextUsername : undefined,
+      nis: nextRole === 'siswa' ? nextUsername : undefined,
       email: nextEmail || undefined,
       phone: nextPhone || undefined,
     };
 
-    const next = accounts.map((a) => (a.id === id ? updatedAccount : a));
-    persistLocalAccounts(next);
+    if (isSupabaseConfigured) {
+      const { data, error } = await supabase
+        .from('accounts')
+        .update({
+          full_name: updatedAccount.fullName,
+          username: updatedAccount.username,
+          nis: updatedAccount.nis || null,
+          email: updatedAccount.email || null,
+          phone: updatedAccount.phone || null,
+          role: updatedAccount.role,
+          piket_days: updatedAccount.piketDays || [],
+          status: updatedAccount.status,
+        })
+        .eq('id', id)
+        .select('*')
+        .single();
+
+      if (error) {
+        return { ok: false, error: `Gagal memperbarui akun di Supabase: ${error.message}` };
+      }
+
+      const saved = mapAccountFromRow(data);
+      setAccounts((prev) => prev.map((a) => (a.id === id ? saved : a)));
+      return { ok: true, account: saved };
+    }
+
+    setAccounts((prev) => prev.map((a) => (a.id === id ? updatedAccount : a)));
     return { ok: true, account: updatedAccount };
   };
 
@@ -574,28 +472,29 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return { ok: false, error: 'Password baru minimal 6 karakter.' };
     }
 
-    if (backendMode === 'postgres') {
-      const res = await apiRequest<{ ok: boolean; error?: string; account?: AccountUser }>(
-        `/api/accounts/${encodeURIComponent(id)}/reset-password`,
-        {
-          method: 'POST',
-          body: JSON.stringify({ newPassword }),
-        }
-      );
-      if (!res.ok || !res.data.account) {
-        return { ok: false, error: res.data?.error || 'Gagal mereset password.' };
-      }
-      return { ok: true, account: res.data.account };
-    }
-
     const target = accounts.find((a) => a.id === id);
     if (!target) return { ok: false, error: 'Akun tidak ditemukan.' };
 
-    const updated: AccountUser = {
-      ...target,
-      passwordHash: hashPassword(newPassword),
-    };
-    persistLocalAccounts(accounts.map((a) => (a.id === id ? updated : a)));
+    const nextHash = hashPassword(newPassword);
+
+    if (isSupabaseConfigured) {
+      const { data, error } = await supabase
+        .from('accounts')
+        .update({ password_hash: nextHash })
+        .eq('id', id)
+        .select('*')
+        .single();
+
+      if (error) {
+        return { ok: false, error: `Gagal mereset password di Supabase: ${error.message}` };
+      }
+      const saved = mapAccountFromRow(data);
+      setAccounts((prev) => prev.map((a) => (a.id === id ? saved : a)));
+      return { ok: true, account: saved };
+    }
+
+    const updated: AccountUser = { ...target, passwordHash: nextHash };
+    setAccounts((prev) => prev.map((a) => (a.id === id ? updated : a)));
     return { ok: true, account: updated };
   };
 
@@ -604,58 +503,36 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return { ok: false, error: 'Tidak dapat menghapus akun yang sedang aktif digunakan.' };
     }
 
-    if (backendMode === 'postgres') {
-      const res = await apiRequest<{ ok: boolean; error?: string }>(
-        `/api/accounts/${encodeURIComponent(id)}`,
-        { method: 'DELETE' }
-      );
-      if (!res.ok) {
-        return { ok: false, error: res.data?.error || 'Gagal menghapus akun.' };
+    if (isSupabaseConfigured) {
+      const { error } = await supabase.from('accounts').delete().eq('id', id);
+      if (error) {
+        return { ok: false, error: `Gagal menghapus akun di Supabase: ${error.message}` };
       }
-      setAccounts((prev) => prev.filter((a) => a.id !== id));
-      return { ok: true };
     }
 
-    persistLocalAccounts(accounts.filter((a) => a.id !== id));
+    setAccounts((prev) => prev.filter((a) => a.id !== id));
     return { ok: true };
   };
 
-  const refreshAccounts = () => {
-    if (backendMode === 'local') {
-      setAccounts(loadAccountsFromStorage());
+  const resetDemoAccounts = async () => {
+    const defaults = buildDefaultAccounts();
+    if (isSupabaseConfigured) {
+      const { error } = await supabase
+        .from('accounts')
+        .upsert(defaults.map(mapAccountToRow), { onConflict: 'username' });
+      if (error) {
+        console.error('Gagal mereset akun demo ke Supabase:', error.message);
+        return;
+      }
+      await fetchAccountsFromSupabase();
+      return;
     }
-  };
-
-  const resetDemoAccounts = () => {
-    if (backendMode === 'local') {
-      const defaults = buildDefaultAccounts();
-      persistLocalAccounts(defaults);
-    }
+    setAccounts(defaults);
   };
 
   const signOut = async () => {
-    try {
-      if (backendMode === 'postgres') {
-        await apiRequest('/api/auth/logout', { method: 'POST' }).catch(() => {});
-        setInMemoryAuthToken(null);
-        setAccount(null);
-        setAccounts([]);
-        return;
-      }
-
-      localStorage.removeItem(SESSION_STORAGE_KEY);
-      const keys = Object.keys(localStorage);
-      for (const key of keys) {
-        if (key.includes('supabase.auth.token')) {
-          localStorage.removeItem(key);
-        }
-      }
-      setAccount(null);
-      await supabase.auth.signOut().catch(() => {});
-    } catch {
-      setInMemoryAuthToken(null);
-      setAccount(null);
-    }
+    writeStoredSessionId(null);
+    setAccount(null);
   };
 
   const user = account ? toAppUserShape(account) : null;
@@ -668,7 +545,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         account,
         role,
         accounts,
-        backendMode,
+        supabaseConfigured: isSupabaseConfigured,
         loading,
         signInWithIdentifier,
         createAccount,

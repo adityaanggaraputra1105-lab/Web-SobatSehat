@@ -117,10 +117,10 @@ export default function MedicineInventoryPanel() {
     setIsModalOpen(true);
   };
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (editingMed) {
-      updateMedicine(editingMed.id, {
+      const res = await updateMedicine(editingMed.id, {
         name: formData.name.trim(),
         category: formData.category,
         stock: Number(formData.stock),
@@ -128,10 +128,14 @@ export default function MedicineInventoryPanel() {
         expiryDate: formData.expiryDate,
         notes: formData.notes.trim(),
       });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal memperbarui inventaris obat', 'error');
+        return;
+      }
       showToast(`Inventaris "${formData.name}" berhasil diperbarui.`);
       setIsModalOpen(false);
     } else {
-      const res = addMedicine({
+      const res = await addMedicine({
         name: formData.name,
         category: formData.category,
         stock: Number(formData.stock),
@@ -349,7 +353,7 @@ export default function MedicineInventoryPanel() {
                           type="button"
                           title="Kurangi 1"
                           disabled={item.stock <= 0}
-                          onClick={() => adjustMedicineStock(item.id, -1)}
+                          onClick={() => void adjustMedicineStock(item.id, -1)}
                           className="p-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-100 disabled:opacity-30"
                         >
                           <Minus size={14} />
@@ -357,9 +361,13 @@ export default function MedicineInventoryPanel() {
                         <button
                           type="button"
                           title="Tambah 5"
-                          onClick={() => {
-                            adjustMedicineStock(item.id, 5);
-                            showToast(`Stok ${item.name} ditambah +5 ${item.unit}.`);
+                          onClick={async () => {
+                            const res = await adjustMedicineStock(item.id, 5);
+                            if (res.ok) {
+                              showToast(`Stok ${item.name} ditambah +5 ${item.unit}.`);
+                            } else {
+                              showToast(res.error || 'Gagal menambah stok', 'error');
+                            }
                           }}
                           className="px-2 py-1 rounded-lg bg-brand-50 text-[#059669] border border-brand-200 text-xs font-bold hover:bg-brand-100"
                         >
@@ -376,9 +384,13 @@ export default function MedicineInventoryPanel() {
                         <button
                           type="button"
                           title="Hapus Item"
-                          onClick={() => {
-                            deleteMedicine(item.id);
-                            showToast(`Item "${item.name}" dihapus dari inventaris.`);
+                          onClick={async () => {
+                            const res = await deleteMedicine(item.id);
+                            if (res.ok) {
+                              showToast(`Item "${item.name}" dihapus dari inventaris.`);
+                            } else {
+                              showToast(res.error || 'Gagal menghapus item', 'error');
+                            }
                           }}
                           className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
                         >

@@ -76,14 +76,14 @@ export default function NewVisit() {
       .slice(0, 25);
   }, [students, search]);
 
-  const handleQuickRegister = (e: React.FormEvent) => {
+  const handleQuickRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     const allergies = newStudentFormData.allergies
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
 
-    const res = addStudent({
+    const res = await addStudent({
       nis: newStudentFormData.nis,
       fullName: newStudentFormData.fullName,
       gender: 'L',
@@ -119,7 +119,7 @@ export default function NewVisit() {
     [medicines, selectedMedicineId]
   );
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedStudent) return;
 
@@ -136,7 +136,7 @@ export default function NewVisit() {
       ? `${selectedMedicine.name} (${medicineQty} ${selectedMedicine.unit})${medNote ? ` · ${medNote}` : ''}`
       : medNote || 'Istirahat & observasi';
 
-    const created = addVisit({
+    const res = await addVisit({
       student_id: selectedStudent.id,
       student_nis: selectedStudent.nis,
       student_name: selectedStudent.fullName,
@@ -155,7 +155,12 @@ export default function NewVisit() {
       condition_notes: formData.condition,
     });
 
-    setSavedVisit(created);
+    if (!res.ok || !res.visit) {
+      showToast(res.error || 'Gagal menyimpan catatan kunjungan ke Supabase.', 'error');
+      return;
+    }
+
+    setSavedVisit(res.visit);
     setStep(3);
     showToast(
       selectedMedicine

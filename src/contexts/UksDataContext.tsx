@@ -1,23 +1,37 @@
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import React, {
+  createContext,
+  useContext,
+  useState,
+  useEffect,
+  useCallback,
+  useMemo,
+  useRef,
+} from 'react';
 import {
   StudentRecord,
   VisitRecord,
   SelfReportRequest,
   UksStatus,
   MedicineItem,
-  AccountUser,
 } from '../types/uks';
 import { MOCK_STUDENTS, INITIAL_VISITS, INITIAL_SELF_REPORTS } from '../data/mockStudents';
 import { MOCK_MEDICINES } from '../data/mockMedicines';
 import { useAuth } from './AuthContext';
-import { apiRequest } from '../lib/apiClient';
+import { supabase, isSupabaseConfigured } from '../lib/supabase';
+import {
+  buildDefaultVisitRows,
+  deriveSelfReportsFromVisits,
+  ensureInitialSeed,
+  mapMedicineFromRow,
+  mapMedicineToRow,
+  mapStudentFromRow,
+  mapStudentToRow,
+  mapVisitFromRow,
+  mapVisitToRow,
+  VisitWithReportMeta,
+} from '../lib/supabaseSync';
 
-export const UKS_STORAGE_KEYS = {
-  students: 'sanaschola_students_v2',
-  visits: 'sanaschola_visits_v2',
-  selfReports: 'sanaschola_self_reports_v2',
-  medicines: 'sanaschola_medicines_v2',
-};
+export type SyncConnectionStatus = 'online' | 'connecting' | 'unconfigured' | 'error';
 
 export interface SelfReportProcessDetails {
   staffName?: string;
@@ -33,174 +47,269 @@ export interface SelfReportProcessDetails {
 
 interface UksDataContextType {
   students: StudentRecord[];
-  visits: VisitRecord[];
+  visits: VisitWithReportMeta[];
   selfReports: SelfReportRequest[];
   medicines: MedicineItem[];
   lastSyncedAt: Date;
-  addStudent: (student: Omit<StudentRecord, 'id'>) => { ok: boolean; error?: string; student?: StudentRecord };
-  updateStudent: (id: string, updates: Partial<StudentRecord>) => { ok: boolean; error?: string };
-  deleteStudent: (id: string) => void;
-  addVisit: (visit: Omit<VisitRecord, 'id'>) => VisitRecord;
+  syncStatus: SyncConnectionStatus;
+  realtimeConnected: boolean;
+  syncError: string | null;
+  addStudent: (
+    student: Omit<StudentRecord, 'id'>
+  ) => Promise<{ ok: boolean; error?: string; student?: StudentRecord }>;
+  updateStudent: (
+    id: string,
+    updates: Partial<StudentRecord>
+  ) => Promise<{ ok: boolean; error?: string }>;
+  deleteStudent: (id: string) => Promise<{ ok: boolean; error?: string }>;
+  addVisit: (visit: Omit<VisitRecord, 'id'>) => Promise<{ ok: boolean; error?: string; visit?: VisitRecord }>;
   addSelfReport: (
     report: Omit<SelfReportRequest, 'id' | 'status' | 'createdAt'>
-  ) => { report: SelfReportRequest; visit: VisitRecord };
+  ) => Promise<{ ok: boolean; error?: string; report?: SelfReportRequest; visit?: VisitRecord }>;
   updateSelfReportStatus: (
     id: string,
     status: SelfReportRequest['status'],
     details?: SelfReportProcessDetails
-  ) => void;
-  ensureStudentForAccount: (params: { nis: string; fullName: string; phone?: string }) => StudentRecord;
-  addMedicine: (item: Omit<MedicineItem, 'id'>) => { ok: boolean; error?: string; medicine?: MedicineItem };
-  updateMedicine: (id: string, updates: Partial<MedicineItem>) => void;
-  adjustMedicineStock: (id: string, delta: number) => void;
-  deleteMedicine: (id: string) => void;
-  refreshData: () => void;
-  resetDemoData: () => void;
+  ) => Promise<{ ok: boolean; error?: string }>;
+  ensureStudentForAccount: (params: {
+    nis: string;
+    fullName: string;
+    phone?: string;
+  }) => Promise<StudentRecord>;
+  addMedicine: (
+    item: Omit<MedicineItem, 'id'>
+  ) => Promise<{ ok: boolean; error?: string; medicine?: MedicineItem }>;
+  updateMedicine: (
+    id: string,
+    updates: Partial<MedicineItem>
+  ) => Promise<{ ok: boolean; error?: string }>;
+  adjustMedicineStock: (id: string, delta: number) => Promise<{ ok: boolean; error?: string }>;
+  deleteMedicine: (id: string) => Promise<{ ok: boolean; error?: string }>;
+  refreshData: () => Promise<{ ok: boolean; error?: string }>;
+  resetDemoData: () => Promise<{ ok: boolean; error?: string }>;
 }
 
 const UksDataContext = createContext<UksDataContextType | undefined>(undefined);
 
-function loadFromStorage<T>(key: string, fallback: T): T {
-  try {
-    const raw = localStorage.getItem(key);
-    if (!raw) {
-      localStorage.setItem(key, JSON.stringify(fallback));
-      return fallback;
-    }
-    return JSON.parse(raw);
-  } catch {
-    localStorage.setItem(key, JSON.stringify(fallback));
-    return fallback;
-  }
+function buildInMemoryDefaultVisits(): VisitWithReportMeta[] {
+  const reportById = new Map(INITIAL_SELF_REPORTS.map((r) => [r.id, r]));
+  return INITIAL_VISITS.map((v) => {
+    const linked = v.source_report_id ? reportById.get(v.source_report_id) : undefined;
+    return {
+      ...v,
+      is_self_report: Boolean(linked || v.source_report_id),
+      complaint_type: linked?.complaintType,
+      description: linked?.description,
+      urgency: linked?.urgency,
+      report_status: linked?.status,
+    };
+  });
 }
 
 export function UksDataProvider({ children }: { children: React.ReactNode }) {
-  const { account, backendMode, setAccountsFromServer } = useAuth();
+  const { refreshAccounts } = useAuth();
 
   const [students, setStudents] = useState<StudentRecord[]>(() =>
-    loadFromStorage<StudentRecord[]>(UKS_STORAGE_KEYS.students, MOCK_STUDENTS)
+    isSupabaseConfigured ? [] : MOCK_STUDENTS
   );
-  const [visits, setVisits] = useState<VisitRecord[]>(() =>
-    loadFromStorage<VisitRecord[]>(UKS_STORAGE_KEYS.visits, INITIAL_VISITS)
-  );
-  const [selfReports, setSelfReports] = useState<SelfReportRequest[]>(() =>
-    loadFromStorage<SelfReportRequest[]>(UKS_STORAGE_KEYS.selfReports, INITIAL_SELF_REPORTS)
+  const [visits, setVisits] = useState<VisitWithReportMeta[]>(() =>
+    isSupabaseConfigured ? [] : buildInMemoryDefaultVisits()
   );
   const [medicines, setMedicines] = useState<MedicineItem[]>(() =>
-    loadFromStorage<MedicineItem[]>(UKS_STORAGE_KEYS.medicines, MOCK_MEDICINES)
+    isSupabaseConfigured ? [] : MOCK_MEDICINES
   );
   const [lastSyncedAt, setLastSyncedAt] = useState<Date>(() => new Date());
+  const [syncStatus, setSyncStatus] = useState<SyncConnectionStatus>(() =>
+    isSupabaseConfigured ? 'connecting' : 'unconfigured'
+  );
+  const [realtimeConnected, setRealtimeConnected] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
 
-  const fetchServerBootstrap = useCallback(async () => {
-    if (backendMode !== 'postgres' || !account) return;
-    try {
-      const res = await apiRequest<{
-        ok: boolean;
-        students: StudentRecord[];
-        visits: VisitRecord[];
-        selfReports: SelfReportRequest[];
-        medicines: MedicineItem[];
-        accounts: AccountUser[];
-      }>('/api/data/bootstrap');
+  const isFetchingRef = useRef(false);
+  const tableTimersRef = useRef<Record<string, number>>({});
 
-      if (res.ok) {
-        setStudents(res.data.students || []);
-        setVisits(res.data.visits || []);
-        setSelfReports(res.data.selfReports || []);
-        setMedicines(res.data.medicines || []);
-        if (Array.isArray(res.data.accounts)) {
-          setAccountsFromServer(res.data.accounts);
-        }
-        setLastSyncedAt(new Date());
-      }
-    } catch (err) {
-      console.error('Failed syncing data from PostgreSQL:', err);
+  const selfReports = useMemo(() => deriveSelfReportsFromVisits(visits), [visits]);
+
+  const fetchStudents = useCallback(async (): Promise<boolean> => {
+    if (!isSupabaseConfigured) return false;
+    const { data, error } = await supabase
+      .from('students')
+      .select('*')
+      .order('nis', { ascending: true });
+    if (error) {
+      setSyncError(error.message);
+      return false;
     }
-  }, [backendMode, account, setAccountsFromServer]);
+    setStudents((data || []).map(mapStudentFromRow));
+    return true;
+  }, []);
 
-  const refreshData = useCallback(() => {
-    if (backendMode === 'postgres') {
-      void fetchServerBootstrap();
+  const fetchMedicines = useCallback(async (): Promise<boolean> => {
+    if (!isSupabaseConfigured) return false;
+    const { data, error } = await supabase
+      .from('medicines')
+      .select('*')
+      .order('name', { ascending: true });
+    if (error) {
+      setSyncError(error.message);
+      return false;
+    }
+    setMedicines((data || []).map(mapMedicineFromRow));
+    return true;
+  }, []);
+
+  const fetchVisits = useCallback(async (): Promise<boolean> => {
+    if (!isSupabaseConfigured) return false;
+    const { data, error } = await supabase
+      .from('visits')
+      .select('*')
+      .order('visit_date', { ascending: false });
+    if (error) {
+      setSyncError(error.message);
+      return false;
+    }
+    setVisits((data || []).map(mapVisitFromRow));
+    return true;
+  }, []);
+
+  const syncAllFromSupabase = useCallback(
+    async (options?: { includeAccounts?: boolean; silent?: boolean }): Promise<{ ok: boolean; error?: string }> => {
+      if (!isSupabaseConfigured) {
+        setSyncStatus('unconfigured');
+        return { ok: false, error: 'Konfigurasi VITE_SUPABASE_URL dan VITE_SUPABASE_ANON_KEY belum diisi.' };
+      }
+
+      if (isFetchingRef.current && options?.silent) {
+        return { ok: true };
+      }
+      isFetchingRef.current = true;
+
+      try {
+        const seedRes = await ensureInitialSeed();
+        if (!seedRes.ok) {
+          setSyncStatus('error');
+          setSyncError(seedRes.error || 'Gagal menginisialisasi tabel Supabase.');
+          return { ok: false, error: seedRes.error };
+        }
+
+        const [stuOk, medOk, visOk] = await Promise.all([
+          fetchStudents(),
+          fetchMedicines(),
+          fetchVisits(),
+          options?.includeAccounts !== false ? refreshAccounts() : Promise.resolve(),
+        ]);
+
+        if (!stuOk || !medOk || !visOk) {
+          setSyncStatus('error');
+          return { ok: false, error: 'Gagal memuat sebagian data dari Supabase.' };
+        }
+
+        setSyncStatus('online');
+        setSyncError(null);
+        setLastSyncedAt(new Date());
+        return { ok: true };
+      } catch (err: any) {
+        const msg = err?.message || 'Koneksi ke Supabase terputus.';
+        setSyncStatus('error');
+        setSyncError(msg);
+        return { ok: false, error: msg };
+      } finally {
+        isFetchingRef.current = false;
+      }
+    },
+    [fetchStudents, fetchMedicines, fetchVisits, refreshAccounts]
+  );
+
+  const refreshData = useCallback(async () => {
+    if (!isSupabaseConfigured) {
+      setLastSyncedAt(new Date());
+      return { ok: false, error: 'Supabase belum terkonfigurasi.' };
+    }
+    return syncAllFromSupabase({ includeAccounts: true, silent: false });
+  }, [syncAllFromSupabase]);
+
+  // Initial load + Supabase Realtime subscription + 5s silent background sync
+  useEffect(() => {
+    if (!isSupabaseConfigured) {
+      setSyncStatus('unconfigured');
+      setRealtimeConnected(false);
       return;
     }
-    setStudents(loadFromStorage<StudentRecord[]>(UKS_STORAGE_KEYS.students, MOCK_STUDENTS));
-    setVisits(loadFromStorage<VisitRecord[]>(UKS_STORAGE_KEYS.visits, INITIAL_VISITS));
-    setSelfReports(loadFromStorage<SelfReportRequest[]>(UKS_STORAGE_KEYS.selfReports, INITIAL_SELF_REPORTS));
-    setMedicines(loadFromStorage<MedicineItem[]>(UKS_STORAGE_KEYS.medicines, MOCK_MEDICINES));
-    setLastSyncedAt(new Date());
-  }, [backendMode, fetchServerBootstrap]);
 
-  // Hydrate PostgreSQL data whenever user logs in or switches to postgres mode
-  useEffect(() => {
-    if (backendMode === 'postgres') {
-      if (account) {
-        void fetchServerBootstrap();
-      } else {
-        setStudents([]);
-        setVisits([]);
-        setSelfReports([]);
-        setMedicines([]);
-      }
-    } else {
-      setStudents(loadFromStorage<StudentRecord[]>(UKS_STORAGE_KEYS.students, MOCK_STUDENTS));
-      setVisits(loadFromStorage<VisitRecord[]>(UKS_STORAGE_KEYS.visits, INITIAL_VISITS));
-      setSelfReports(
-        loadFromStorage<SelfReportRequest[]>(UKS_STORAGE_KEYS.selfReports, INITIAL_SELF_REPORTS)
-      );
-      setMedicines(loadFromStorage<MedicineItem[]>(UKS_STORAGE_KEYS.medicines, MOCK_MEDICINES));
-    }
-  }, [backendMode, account?.id, fetchServerBootstrap]);
+    let cancelled = false;
+    void syncAllFromSupabase({ includeAccounts: true, silent: false });
 
-  // Multi-tab real-time sync via storage event in local mode
-  useEffect(() => {
-    if (backendMode !== 'local') return;
-    const handleStorage = (event: StorageEvent) => {
-      if (!event.key || Object.values(UKS_STORAGE_KEYS).includes(event.key)) {
-        refreshData();
+    const scheduleTableSync = (table: string) => {
+      if (cancelled) return;
+      if (tableTimersRef.current[table]) {
+        window.clearTimeout(tableTimersRef.current[table]);
       }
+      tableTimersRef.current[table] = window.setTimeout(async () => {
+        if (cancelled) return;
+        let ok = true;
+        if (table === 'visits') ok = await fetchVisits();
+        else if (table === 'students') ok = await fetchStudents();
+        else if (table === 'medicines') ok = await fetchMedicines();
+        else if (table === 'accounts') await refreshAccounts();
+
+        if (!cancelled && ok) {
+          setSyncStatus('online');
+          setSyncError(null);
+          setLastSyncedAt(new Date());
+        }
+      }, 120);
     };
-    window.addEventListener('storage', handleStorage);
-    return () => window.removeEventListener('storage', handleStorage);
-  }, [backendMode, refreshData]);
 
-  useEffect(() => {
-    if (backendMode !== 'local') return;
-    try {
-      localStorage.setItem(UKS_STORAGE_KEYS.students, JSON.stringify(students));
-    } catch (e) {
-      console.error('Failed saving students:', e);
-    }
-  }, [students, backendMode]);
+    const channel = supabase
+      .channel('sanaschola-live')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public' },
+        (payload) => {
+          const table = payload.table;
+          if (
+            table === 'visits' ||
+            table === 'students' ||
+            table === 'medicines' ||
+            table === 'accounts'
+          ) {
+            scheduleTableSync(table);
+          }
+        }
+      )
+      .subscribe((status) => {
+        if (cancelled) return;
+        if (status === 'SUBSCRIBED') {
+          setRealtimeConnected(true);
+          setSyncStatus('online');
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          setRealtimeConnected(false);
+        }
+      });
 
-  useEffect(() => {
-    if (backendMode !== 'local') return;
-    try {
-      localStorage.setItem(UKS_STORAGE_KEYS.visits, JSON.stringify(visits));
-      localStorage.setItem('sanaschola_visits', JSON.stringify(visits));
-    } catch (e) {
-      console.error('Failed saving visits:', e);
-    }
-  }, [visits, backendMode]);
+    // Silent background auto-sync every 5 seconds as resilience backup
+    const intervalId = window.setInterval(() => {
+      if (!cancelled) {
+        void syncAllFromSupabase({ includeAccounts: true, silent: true });
+      }
+    }, 5000);
 
-  useEffect(() => {
-    if (backendMode !== 'local') return;
-    try {
-      localStorage.setItem(UKS_STORAGE_KEYS.selfReports, JSON.stringify(selfReports));
-    } catch (e) {
-      console.error('Failed saving self reports:', e);
-    }
-  }, [selfReports, backendMode]);
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+      for (const timerId of Object.values(tableTimersRef.current) as number[]) {
+        window.clearTimeout(timerId);
+      }
+      tableTimersRef.current = {};
+      void supabase.removeChannel(channel);
+    };
+  }, [syncAllFromSupabase, fetchVisits, fetchStudents, fetchMedicines, refreshAccounts]);
 
-  useEffect(() => {
-    if (backendMode !== 'local') return;
-    try {
-      localStorage.setItem(UKS_STORAGE_KEYS.medicines, JSON.stringify(medicines));
-    } catch (e) {
-      console.error('Failed saving medicines:', e);
-    }
-  }, [medicines, backendMode]);
+  // ============================================================================
+  // CRUD Mutations -> Direct to Supabase
+  // ============================================================================
 
-  const addStudent = (studentData: Omit<StudentRecord, 'id'>) => {
+  const addStudent = async (studentData: Omit<StudentRecord, 'id'>) => {
     const normalizedNis = studentData.nis.trim();
     if (!normalizedNis || !studentData.fullName.trim() || !studentData.className.trim()) {
       return { ok: false, error: 'NIS, Nama Lengkap, dan Kelas wajib diisi.' };
@@ -218,22 +327,27 @@ export function UksDataProvider({ children }: { children: React.ReactNode }) {
       className: studentData.className.trim(),
     };
 
-    setStudents((prev) => [created, ...prev]);
-    setLastSyncedAt(new Date());
-
-    if (backendMode === 'postgres') {
-      void apiRequest('/api/students', {
-        method: 'POST',
-        body: JSON.stringify(created),
-      }).then((res) => {
-        if (!res.ok) void fetchServerBootstrap();
-      });
+    if (isSupabaseConfigured) {
+      const { data, error } = await supabase
+        .from('students')
+        .insert(mapStudentToRow(created))
+        .select('*')
+        .single();
+      if (error) {
+        return { ok: false, error: `Gagal menyimpan siswa ke Supabase: ${error.message}` };
+      }
+      const saved = mapStudentFromRow(data);
+      setStudents((prev) => [saved, ...prev.filter((s) => s.id !== saved.id)]);
+      setLastSyncedAt(new Date());
+      return { ok: true, student: saved };
     }
 
+    setStudents((prev) => [created, ...prev]);
+    setLastSyncedAt(new Date());
     return { ok: true, student: created };
   };
 
-  const updateStudent = (id: string, updates: Partial<StudentRecord>) => {
+  const updateStudent = async (id: string, updates: Partial<StudentRecord>) => {
     if (updates.nis) {
       const duplicate = students.some(
         (s) => s.id !== id && s.nis.toLowerCase() === updates.nis!.trim().toLowerCase()
@@ -242,53 +356,123 @@ export function UksDataProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, error: `NIS ${updates.nis} sudah digunakan siswa lain.` };
       }
     }
-    setStudents((prev) => prev.map((s) => (s.id === id ? { ...s, ...updates } : s)));
-    setLastSyncedAt(new Date());
 
-    if (backendMode === 'postgres') {
-      void apiRequest(`/api/students/${encodeURIComponent(id)}`, {
-        method: 'PATCH',
-        body: JSON.stringify(updates),
-      }).then((res) => {
-        if (!res.ok) void fetchServerBootstrap();
-      });
+    const existing = students.find((s) => s.id === id);
+    if (!existing) {
+      return { ok: false, error: 'Data siswa tidak ditemukan.' };
     }
 
+    const merged: StudentRecord = { ...existing, ...updates };
+
+    if (isSupabaseConfigured) {
+      const row = mapStudentToRow(merged);
+      const { id: _ignoreId, ...updateCols } = row;
+      const { data, error } = await supabase
+        .from('students')
+        .update(updateCols)
+        .eq('id', id)
+        .select('*')
+        .single();
+      if (error) {
+        return { ok: false, error: `Gagal memperbarui siswa di Supabase: ${error.message}` };
+      }
+      const saved = mapStudentFromRow(data);
+      setStudents((prev) => prev.map((s) => (s.id === id ? saved : s)));
+      setLastSyncedAt(new Date());
+      return { ok: true };
+    }
+
+    setStudents((prev) => prev.map((s) => (s.id === id ? merged : s)));
+    setLastSyncedAt(new Date());
     return { ok: true };
   };
 
-  const deleteStudent = (id: string) => {
+  const deleteStudent = async (id: string) => {
+    if (isSupabaseConfigured) {
+      const { error } = await supabase.from('students').delete().eq('id', id);
+      if (error) {
+        return { ok: false, error: error.message };
+      }
+    }
     setStudents((prev) => prev.filter((s) => s.id !== id));
     setLastSyncedAt(new Date());
-
-    if (backendMode === 'postgres') {
-      void apiRequest(`/api/students/${encodeURIComponent(id)}`, { method: 'DELETE' }).then((res) => {
-        if (!res.ok) void fetchServerBootstrap();
-      });
-    }
+    return { ok: true };
   };
 
-  const addVisit = (visitData: Omit<VisitRecord, 'id'>): VisitRecord => {
-    const created: VisitRecord = {
+  const deductMedicineStockInSupabase = async (medicineId: string, qtyToDeduct: number) => {
+    const { data: currentMed, error: fetchErr } = await supabase
+      .from('medicines')
+      .select('stock')
+      .eq('id', medicineId)
+      .maybeSingle();
+
+    if (fetchErr || !currentMed) return;
+    const nextStock = Math.max(0, Number(currentMed.stock || 0) - qtyToDeduct);
+    await supabase.from('medicines').update({ stock: nextStock }).eq('id', medicineId);
+    setMedicines((prev) =>
+      prev.map((m) => (m.id === medicineId ? { ...m, stock: nextStock } : m))
+    );
+  };
+
+  const addVisit = async (visitData: Omit<VisitRecord, 'id'>) => {
+    const created: VisitWithReportMeta = {
       ...visitData,
       id: `vis-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      is_self_report: Boolean(visitData.source_report_id),
     };
-    setVisits((prev) => [created, ...prev]);
 
+    const nextStudentStatus: UksStatus = (
+      visitData.status === 'Kembali ke Kelas' ? 'Sehat / Di Kelas' : visitData.status
+    ) as UksStatus;
+
+    if (isSupabaseConfigured) {
+      const { data, error } = await supabase
+        .from('visits')
+        .insert(mapVisitToRow(created))
+        .select('*')
+        .single();
+
+      if (error) {
+        return { ok: false, error: `Gagal mencatat kunjungan ke Supabase: ${error.message}` };
+      }
+
+      const savedVisit = mapVisitFromRow(data);
+      setVisits((prev) => [savedVisit, ...prev.filter((v) => v.id !== savedVisit.id)]);
+
+      // Update student UKS status in Supabase
+      await supabase
+        .from('students')
+        .update({
+          uks_status: nextStudentStatus,
+          last_visit_date: visitData.visit_date,
+        })
+        .or(`id.eq.${visitData.student_id},nis.eq.${visitData.student_nis}`);
+
+      setStudents((prev) =>
+        prev.map((s) =>
+          s.id === visitData.student_id || s.nis === visitData.student_nis
+            ? { ...s, uksStatus: nextStudentStatus, lastVisitDate: visitData.visit_date }
+            : s
+        )
+      );
+
+      if (visitData.medicine_id) {
+        const qtyToDeduct = Math.max(1, Number(visitData.medicine_qty) || 1);
+        await deductMedicineStockInSupabase(visitData.medicine_id, qtyToDeduct);
+      }
+
+      setLastSyncedAt(new Date());
+      return { ok: true, visit: savedVisit };
+    }
+
+    setVisits((prev) => [created, ...prev]);
     setStudents((prev) =>
       prev.map((s) =>
         s.id === visitData.student_id || s.nis === visitData.student_nis
-          ? {
-              ...s,
-              uksStatus: (visitData.status === 'Kembali ke Kelas'
-                ? 'Sehat / Di Kelas'
-                : visitData.status) as UksStatus,
-              lastVisitDate: visitData.visit_date,
-            }
+          ? { ...s, uksStatus: nextStudentStatus, lastVisitDate: visitData.visit_date }
           : s
       )
     );
-
     if (visitData.medicine_id) {
       const qtyToDeduct = Math.max(1, Number(visitData.medicine_qty) || 1);
       setMedicines((prev) =>
@@ -297,42 +481,21 @@ export function UksDataProvider({ children }: { children: React.ReactNode }) {
         )
       );
     }
-
     setLastSyncedAt(new Date());
-
-    if (backendMode === 'postgres') {
-      void apiRequest('/api/visits', {
-        method: 'POST',
-        body: JSON.stringify(created),
-      }).then((res) => {
-        if (!res.ok) void fetchServerBootstrap();
-      });
-    }
-
-    return created;
+    return { ok: true, visit: created };
   };
 
-  const addSelfReport = (
+  const addSelfReport = async (
     reportData: Omit<SelfReportRequest, 'id' | 'status' | 'createdAt'>
-  ): { report: SelfReportRequest; visit: VisitRecord } => {
+  ) => {
     const nowIso = new Date().toISOString();
     const uid = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const reportId = `sr-${uid}`;
     const visitId = `vis-sr-${uid}`;
 
-    const createdReport: SelfReportRequest = {
-      ...reportData,
-      id: reportId,
-      linkedVisitId: visitId,
-      studentUsername: reportData.studentUsername || reportData.studentNis,
-      status: 'Menunggu',
-      action: 'Belum diperiksa petugas',
-      medication: 'Belum diperiksa petugas',
-      createdAt: nowIso,
-    };
-
-    const createdVisit: VisitRecord = {
+    const createdVisit: VisitWithReportMeta = {
       id: visitId,
+      is_self_report: true,
       source_report_id: reportId,
       student_id: reportData.studentId,
       student_nis: reportData.studentNis,
@@ -340,7 +503,11 @@ export function UksDataProvider({ children }: { children: React.ReactNode }) {
       student_name: reportData.studentName,
       student_class: reportData.studentClass,
       visit_date: nowIso,
+      complaint_type: reportData.complaintType,
+      description: reportData.description,
       complaint: `${reportData.complaintType} — ${reportData.description}`,
+      urgency: reportData.urgency,
+      report_status: 'Menunggu',
       temperature: '-',
       blood_pressure: '-',
       medication: 'Belum diperiksa petugas',
@@ -356,69 +523,66 @@ export function UksDataProvider({ children }: { children: React.ReactNode }) {
       condition_notes: '',
     };
 
-    setSelfReports((prev) => {
-      const next = [createdReport, ...prev];
-      if (backendMode === 'local') {
-        try {
-          localStorage.setItem(UKS_STORAGE_KEYS.selfReports, JSON.stringify(next));
-        } catch {}
-      }
-      return next;
-    });
+    const createdReport: SelfReportRequest = {
+      ...reportData,
+      id: reportId,
+      linkedVisitId: visitId,
+      studentUsername: reportData.studentUsername || reportData.studentNis,
+      status: 'Menunggu',
+      action: 'Belum diperiksa petugas',
+      medication: 'Belum diperiksa petugas',
+      createdAt: nowIso,
+    };
 
-    setVisits((prev) => {
-      const next = [createdVisit, ...prev];
-      if (backendMode === 'local') {
-        try {
-          localStorage.setItem(UKS_STORAGE_KEYS.visits, JSON.stringify(next));
-          localStorage.setItem('sanaschola_visits', JSON.stringify(next));
-        } catch {}
-      }
-      return next;
-    });
+    if (isSupabaseConfigured) {
+      const { data, error } = await supabase
+        .from('visits')
+        .insert(mapVisitToRow(createdVisit))
+        .select('*')
+        .single();
 
-    setStudents((prev) => {
-      const next = prev.map((s) =>
-        s.id === reportData.studentId || s.nis.toLowerCase() === reportData.studentNis.toLowerCase()
-          ? {
-              ...s,
-              uksStatus: 'Menunggu Pemeriksaan' as UksStatus,
-              lastVisitDate: nowIso,
-            }
-          : s
+      if (error) {
+        return { ok: false, error: `Gagal mengirim laporan ke Supabase: ${error.message}` };
+      }
+
+      const savedVisit = mapVisitFromRow(data);
+      setVisits((prev) => [savedVisit, ...prev.filter((v) => v.id !== savedVisit.id)]);
+
+      await supabase
+        .from('students')
+        .update({ uks_status: 'Menunggu Pemeriksaan', last_visit_date: nowIso })
+        .or(`id.eq.${reportData.studentId},nis.eq.${reportData.studentNis}`);
+
+      setStudents((prev) =>
+        prev.map((s) =>
+          s.id === reportData.studentId || s.nis.toLowerCase() === reportData.studentNis.toLowerCase()
+            ? { ...s, uksStatus: 'Menunggu Pemeriksaan' as UksStatus, lastVisitDate: nowIso }
+            : s
+        )
       );
-      if (backendMode === 'local') {
-        try {
-          localStorage.setItem(UKS_STORAGE_KEYS.students, JSON.stringify(next));
-        } catch {}
-      }
-      return next;
-    });
 
-    setLastSyncedAt(new Date());
-
-    if (backendMode === 'postgres') {
-      void apiRequest('/api/self-reports', {
-        method: 'POST',
-        body: JSON.stringify({
-          ...reportData,
-          id: reportId,
-          linkedVisitId: visitId,
-        }),
-      }).then((res) => {
-        if (!res.ok) void fetchServerBootstrap();
-      });
+      setLastSyncedAt(new Date());
+      return { ok: true, report: createdReport, visit: savedVisit };
     }
 
-    return { report: createdReport, visit: createdVisit };
+    setVisits((prev) => [createdVisit, ...prev]);
+    setStudents((prev) =>
+      prev.map((s) =>
+        s.id === reportData.studentId || s.nis.toLowerCase() === reportData.studentNis.toLowerCase()
+          ? { ...s, uksStatus: 'Menunggu Pemeriksaan' as UksStatus, lastVisitDate: nowIso }
+          : s
+      )
+    );
+    setLastSyncedAt(new Date());
+    return { ok: true, report: createdReport, visit: createdVisit };
   };
 
-  const updateSelfReportStatus = (
+  const updateSelfReportStatus = async (
     id: string,
     status: SelfReportRequest['status'],
     details?: SelfReportProcessDetails
   ) => {
-    const targetReport = selfReports.find((r) => r.id === id);
+    const targetVisit = visits.find((v) => v.source_report_id === id || v.id === id);
 
     const mappedVisitStatus: UksStatus =
       details?.uksStatus ||
@@ -439,151 +603,110 @@ export function UksDataProvider({ children }: { children: React.ReactNode }) {
     const resolvedStaff =
       details?.staffName?.trim() ||
       (status === 'Menunggu' ? 'Menunggu Petugas UKS' : 'Petugas UKS');
-    const resolvedMedication = details?.medication?.trim();
+    const resolvedMedication =
+      details?.medication?.trim() ||
+      (status === 'Menunggu'
+        ? 'Belum diperiksa petugas'
+        : targetVisit?.medication === 'Belum diperiksa petugas'
+        ? 'Observasi & istirahat UKS'
+        : targetVisit?.medication || 'Observasi & istirahat UKS');
     const resolvedNotes = details?.conditionNotes?.trim();
 
-    setSelfReports((prev) => {
-      const next = prev.map((r) =>
-        r.id === id
-          ? {
-              ...r,
-              status,
-              staffName: resolvedStaff,
-              action: resolvedAction,
-              medication: resolvedMedication ?? r.medication,
-              conditionNotes: resolvedNotes ?? r.conditionNotes,
-            }
-          : r
-      );
-      if (backendMode === 'local') {
-        try {
-          localStorage.setItem(UKS_STORAGE_KEYS.selfReports, JSON.stringify(next));
-        } catch {}
-      }
-      return next;
-    });
+    const updatedFields: Partial<VisitWithReportMeta> = {
+      report_status: status,
+      status: mappedVisitStatus,
+      staff_name: resolvedStaff,
+      action: resolvedAction,
+      medication: resolvedMedication,
+      medicine_id: details?.medicineId ?? targetVisit?.medicine_id,
+      medicine_qty: details?.medicineQty ?? targetVisit?.medicine_qty,
+      temperature: details?.temperature?.trim() || targetVisit?.temperature || '-',
+      blood_pressure: details?.bloodPressure?.trim() || targetVisit?.blood_pressure || '-',
+      condition_notes:
+        resolvedNotes !== undefined ? resolvedNotes : targetVisit?.condition_notes || '',
+    };
 
-    setVisits((prev) => {
-      let matched = false;
-      const updated = prev.map((v) => {
-        const isMatch =
-          v.source_report_id === id ||
-          (targetReport?.linkedVisitId && v.id === targetReport.linkedVisitId);
-        if (!isMatch) return v;
-        matched = true;
-        return {
-          ...v,
-          status: mappedVisitStatus,
-          staff_name: resolvedStaff,
-          action: resolvedAction,
-          medication:
-            resolvedMedication ||
-            (status === 'Menunggu'
-              ? 'Belum diperiksa petugas'
-              : v.medication === 'Belum diperiksa petugas'
-              ? 'Observasi & istirahat UKS'
-              : v.medication),
-          medicine_id: details?.medicineId ?? v.medicine_id,
-          medicine_qty: details?.medicineQty ?? v.medicine_qty,
-          temperature: details?.temperature?.trim() || v.temperature,
-          blood_pressure: details?.bloodPressure?.trim() || v.blood_pressure,
-          condition_notes: resolvedNotes !== undefined ? resolvedNotes : v.condition_notes,
-        };
-      });
+    const nextStudentUksStatus: UksStatus =
+      mappedVisitStatus === 'Selesai' || mappedVisitStatus === 'Kembali ke Kelas'
+        ? 'Sudah Ditangani'
+        : mappedVisitStatus;
 
-      let next = updated;
-      if (!matched && targetReport) {
-        const fallbackVisit: VisitRecord = {
-          id: targetReport.linkedVisitId || `vis-${id}`,
-          source_report_id: id,
-          student_id: targetReport.studentId,
-          student_nis: targetReport.studentNis,
-          student_username: targetReport.studentUsername || targetReport.studentNis,
-          student_name: targetReport.studentName,
-          student_class: targetReport.studentClass,
-          visit_date: targetReport.createdAt,
-          complaint: `${targetReport.complaintType} — ${targetReport.description}`,
-          temperature: details?.temperature?.trim() || '-',
-          blood_pressure: details?.bloodPressure?.trim() || '-',
-          medication:
-            resolvedMedication ||
-            (status === 'Menunggu' ? 'Belum diperiksa petugas' : 'Observasi & istirahat UKS'),
-          medicine_id: details?.medicineId,
-          medicine_qty: details?.medicineQty,
-          action: resolvedAction,
-          severity:
-            targetReport.urgency === 'darurat'
-              ? 'berat'
-              : targetReport.urgency === 'sedang'
-              ? 'sedang'
-              : 'ringan',
-          status: mappedVisitStatus,
-          staff_name: resolvedStaff,
-          condition_notes: resolvedNotes || '',
-        };
-        next = [fallbackVisit, ...updated];
+    if (isSupabaseConfigured && targetVisit) {
+      const { data, error } = await supabase
+        .from('visits')
+        .update({
+          report_status: updatedFields.report_status,
+          status: updatedFields.status,
+          staff_name: updatedFields.staff_name,
+          action: updatedFields.action,
+          medication: updatedFields.medication,
+          medicine_id: updatedFields.medicine_id || null,
+          medicine_qty: updatedFields.medicine_qty ?? null,
+          temperature: updatedFields.temperature,
+          blood_pressure: updatedFields.blood_pressure,
+          condition_notes: updatedFields.condition_notes,
+        })
+        .eq('id', targetVisit.id)
+        .select('*')
+        .single();
+
+      if (error) {
+        return { ok: false, error: `Gagal memperbarui status keluhan: ${error.message}` };
       }
 
-      if (backendMode === 'local') {
-        try {
-          localStorage.setItem(UKS_STORAGE_KEYS.visits, JSON.stringify(next));
-          localStorage.setItem('sanaschola_visits', JSON.stringify(next));
-        } catch {}
-      }
-      return next;
-    });
+      const saved = mapVisitFromRow(data);
+      setVisits((prev) => prev.map((v) => (v.id === saved.id ? saved : v)));
 
-    if (targetReport) {
-      setStudents((prev) => {
-        const next = prev.map((s) =>
-          s.id === targetReport.studentId ||
-          s.nis.toLowerCase() === targetReport.studentNis.toLowerCase()
-            ? {
-                ...s,
-                uksStatus:
-                  mappedVisitStatus === 'Selesai' || mappedVisitStatus === 'Kembali ke Kelas'
-                    ? ('Sudah Ditangani' as UksStatus)
-                    : mappedVisitStatus,
-              }
+      await supabase
+        .from('students')
+        .update({ uks_status: nextStudentUksStatus })
+        .or(`id.eq.${targetVisit.student_id},nis.eq.${targetVisit.student_nis}`);
+
+      setStudents((prev) =>
+        prev.map((s) =>
+          s.id === targetVisit.student_id ||
+          s.nis.toLowerCase() === targetVisit.student_nis.toLowerCase()
+            ? { ...s, uksStatus: nextStudentUksStatus }
             : s
-        );
-        if (backendMode === 'local') {
-          try {
-            localStorage.setItem(UKS_STORAGE_KEYS.students, JSON.stringify(next));
-          } catch {}
-        }
-        return next;
-      });
+        )
+      );
+
+      if (details?.medicineId) {
+        const qtyToDeduct = Math.max(1, Number(details.medicineQty) || 1);
+        await deductMedicineStockInSupabase(details.medicineId, qtyToDeduct);
+      }
+
+      setLastSyncedAt(new Date());
+      return { ok: true };
+    }
+
+    if (targetVisit) {
+      setVisits((prev) =>
+        prev.map((v) => (v.id === targetVisit.id ? { ...v, ...updatedFields } : v))
+      );
+      setStudents((prev) =>
+        prev.map((s) =>
+          s.id === targetVisit.student_id ||
+          s.nis.toLowerCase() === targetVisit.student_nis.toLowerCase()
+            ? { ...s, uksStatus: nextStudentUksStatus }
+            : s
+        )
+      );
     }
 
     if (details?.medicineId) {
       const qtyToDeduct = Math.max(1, Number(details.medicineQty) || 1);
-      setMedicines((prev) => {
-        const next = prev.map((m) =>
+      setMedicines((prev) =>
+        prev.map((m) =>
           m.id === details.medicineId ? { ...m, stock: Math.max(0, m.stock - qtyToDeduct) } : m
-        );
-        if (backendMode === 'local') {
-          try {
-            localStorage.setItem(UKS_STORAGE_KEYS.medicines, JSON.stringify(next));
-          } catch {}
-        }
-        return next;
-      });
+        )
+      );
     }
-
     setLastSyncedAt(new Date());
-
-    if (backendMode === 'postgres') {
-      void apiRequest(`/api/self-reports/${encodeURIComponent(id)}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ status, details }),
-      }).then((res) => {
-        if (!res.ok) void fetchServerBootstrap();
-      });
-    }
+    return { ok: true };
   };
 
-  const ensureStudentForAccount = ({
+  const ensureStudentForAccount = async ({
     nis,
     fullName,
     phone,
@@ -591,13 +714,14 @@ export function UksDataProvider({ children }: { children: React.ReactNode }) {
     nis: string;
     fullName: string;
     phone?: string;
-  }): StudentRecord => {
-    const existing = students.find((s) => s.nis.toLowerCase() === nis.trim().toLowerCase());
+  }): Promise<StudentRecord> => {
+    const cleanNis = nis.trim();
+    const existing = students.find((s) => s.nis.toLowerCase() === cleanNis.toLowerCase());
     if (existing) return existing;
 
     const created: StudentRecord = {
-      id: `stu-${nis.trim()}`,
-      nis: nis.trim(),
+      id: `stu-${cleanNis}`,
+      nis: cleanNis,
       fullName: fullName.trim(),
       gender: 'L',
       age: 15,
@@ -611,12 +735,27 @@ export function UksDataProvider({ children }: { children: React.ReactNode }) {
       medicalSummary: 'Sehat (tidak ada riwayat penyakit kronis).',
       uksStatus: 'Sehat / Di Kelas',
     };
+
+    if (isSupabaseConfigured) {
+      const { data, error } = await supabase
+        .from('students')
+        .upsert(mapStudentToRow(created), { onConflict: 'nis', ignoreDuplicates: true })
+        .select('*')
+        .maybeSingle();
+
+      if (!error && data) {
+        const saved = mapStudentFromRow(data);
+        setStudents((prev) => [saved, ...prev.filter((s) => s.nis !== saved.nis)]);
+        return saved;
+      }
+    }
+
     setStudents((prev) => [created, ...prev]);
     setLastSyncedAt(new Date());
     return created;
   };
 
-  const addMedicine = (item: Omit<MedicineItem, 'id'>) => {
+  const addMedicine = async (item: Omit<MedicineItem, 'id'>) => {
     const cleanName = item.name.trim();
     if (!cleanName) {
       return { ok: false, error: 'Nama obat atau alat P3K wajib diisi.' };
@@ -625,6 +764,7 @@ export function UksDataProvider({ children }: { children: React.ReactNode }) {
     if (duplicate) {
       return { ok: false, error: `Item "${cleanName}" sudah ada di inventaris UKS.` };
     }
+
     const created: MedicineItem = {
       ...item,
       id: `med-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
@@ -632,86 +772,131 @@ export function UksDataProvider({ children }: { children: React.ReactNode }) {
       stock: Math.max(0, Number(item.stock) || 0),
       minThreshold: item.minThreshold || 10,
     };
-    setMedicines((prev) => [created, ...prev]);
-    setLastSyncedAt(new Date());
 
-    if (backendMode === 'postgres') {
-      void apiRequest('/api/medicines', {
-        method: 'POST',
-        body: JSON.stringify(created),
-      }).then((res) => {
-        if (!res.ok) void fetchServerBootstrap();
-      });
+    if (isSupabaseConfigured) {
+      const { data, error } = await supabase
+        .from('medicines')
+        .insert(mapMedicineToRow(created))
+        .select('*')
+        .single();
+      if (error) {
+        return { ok: false, error: `Gagal menambahkan obat ke Supabase: ${error.message}` };
+      }
+      const saved = mapMedicineFromRow(data);
+      setMedicines((prev) => [saved, ...prev.filter((m) => m.id !== saved.id)]);
+      setLastSyncedAt(new Date());
+      return { ok: true, medicine: saved };
     }
 
+    setMedicines((prev) => [created, ...prev]);
+    setLastSyncedAt(new Date());
     return { ok: true, medicine: created };
   };
 
-  const updateMedicine = (id: string, updates: Partial<MedicineItem>) => {
-    setMedicines((prev) =>
-      prev.map((m) =>
-        m.id === id
-          ? { ...m, ...updates, stock: Math.max(0, Number(updates.stock ?? m.stock)) }
-          : m
-      )
-    );
-    setLastSyncedAt(new Date());
+  const updateMedicine = async (id: string, updates: Partial<MedicineItem>) => {
+    const existing = medicines.find((m) => m.id === id);
+    if (!existing) return { ok: false, error: 'Item obat tidak ditemukan.' };
 
-    if (backendMode === 'postgres') {
-      void apiRequest(`/api/medicines/${encodeURIComponent(id)}`, {
-        method: 'PATCH',
-        body: JSON.stringify(updates),
-      }).then((res) => {
-        if (!res.ok) void fetchServerBootstrap();
-      });
+    const merged: MedicineItem = {
+      ...existing,
+      ...updates,
+      stock: Math.max(0, Number(updates.stock ?? existing.stock)),
+    };
+
+    if (isSupabaseConfigured) {
+      const row = mapMedicineToRow(merged);
+      const { id: _ignoreId, ...updateCols } = row;
+      const { data, error } = await supabase
+        .from('medicines')
+        .update(updateCols)
+        .eq('id', id)
+        .select('*')
+        .single();
+      if (error) {
+        return { ok: false, error: `Gagal memperbarui stok obat di Supabase: ${error.message}` };
+      }
+      const saved = mapMedicineFromRow(data);
+      setMedicines((prev) => prev.map((m) => (m.id === id ? saved : m)));
+      setLastSyncedAt(new Date());
+      return { ok: true };
     }
+
+    setMedicines((prev) => prev.map((m) => (m.id === id ? merged : m)));
+    setLastSyncedAt(new Date());
+    return { ok: true };
   };
 
-  const adjustMedicineStock = (id: string, delta: number) => {
+  const adjustMedicineStock = async (id: string, delta: number) => {
+    const existing = medicines.find((m) => m.id === id);
+    if (!existing) return { ok: false, error: 'Item obat tidak ditemukan.' };
+
+    if (isSupabaseConfigured) {
+      const { data: latestRow } = await supabase
+        .from('medicines')
+        .select('stock')
+        .eq('id', id)
+        .maybeSingle();
+
+      const baseStock = latestRow ? Number(latestRow.stock) : existing.stock;
+      const nextStock = Math.max(0, baseStock + delta);
+
+      const { data, error } = await supabase
+        .from('medicines')
+        .update({ stock: nextStock })
+        .eq('id', id)
+        .select('*')
+        .single();
+
+      if (error) {
+        return { ok: false, error: `Gagal mengubah stok di Supabase: ${error.message}` };
+      }
+      const saved = mapMedicineFromRow(data);
+      setMedicines((prev) => prev.map((m) => (m.id === id ? saved : m)));
+      setLastSyncedAt(new Date());
+      return { ok: true };
+    }
+
     setMedicines((prev) =>
       prev.map((m) => (m.id === id ? { ...m, stock: Math.max(0, m.stock + delta) } : m))
     );
     setLastSyncedAt(new Date());
-
-    if (backendMode === 'postgres') {
-      void apiRequest(`/api/medicines/${encodeURIComponent(id)}/adjust`, {
-        method: 'POST',
-        body: JSON.stringify({ delta }),
-      }).then((res) => {
-        if (!res.ok) void fetchServerBootstrap();
-      });
-    }
+    return { ok: true };
   };
 
-  const deleteMedicine = (id: string) => {
+  const deleteMedicine = async (id: string) => {
+    if (isSupabaseConfigured) {
+      const { error } = await supabase.from('medicines').delete().eq('id', id);
+      if (error) {
+        return { ok: false, error: error.message };
+      }
+    }
     setMedicines((prev) => prev.filter((m) => m.id !== id));
     setLastSyncedAt(new Date());
-
-    if (backendMode === 'postgres') {
-      void apiRequest(`/api/medicines/${encodeURIComponent(id)}`, { method: 'DELETE' }).then((res) => {
-        if (!res.ok) void fetchServerBootstrap();
-      });
-    }
+    return { ok: true };
   };
 
-  const resetDemoData = () => {
-    if (backendMode === 'postgres') {
-      void apiRequest('/api/admin/reset-demo', { method: 'POST' }).then(() => {
-        void fetchServerBootstrap();
-      });
-      return;
+  const resetDemoData = async () => {
+    if (isSupabaseConfigured) {
+      const [stuRes, medRes, visRes] = await Promise.all([
+        supabase.from('students').upsert(MOCK_STUDENTS.map(mapStudentToRow), { onConflict: 'nis' }),
+        supabase.from('medicines').upsert(MOCK_MEDICINES.map(mapMedicineToRow), { onConflict: 'name' }),
+        supabase.from('visits').upsert(buildDefaultVisitRows(), { onConflict: 'id' }),
+      ]);
+
+      const err = stuRes.error || medRes.error || visRes.error;
+      if (err) {
+        return { ok: false, error: err.message };
+      }
+
+      await syncAllFromSupabase({ includeAccounts: true, silent: false });
+      return { ok: true };
     }
 
-    localStorage.setItem(UKS_STORAGE_KEYS.students, JSON.stringify(MOCK_STUDENTS));
-    localStorage.setItem(UKS_STORAGE_KEYS.visits, JSON.stringify(INITIAL_VISITS));
-    localStorage.setItem('sanaschola_visits', JSON.stringify(INITIAL_VISITS));
-    localStorage.setItem(UKS_STORAGE_KEYS.selfReports, JSON.stringify(INITIAL_SELF_REPORTS));
-    localStorage.setItem(UKS_STORAGE_KEYS.medicines, JSON.stringify(MOCK_MEDICINES));
     setStudents(MOCK_STUDENTS);
-    setVisits(INITIAL_VISITS);
-    setSelfReports(INITIAL_SELF_REPORTS);
+    setVisits(buildInMemoryDefaultVisits());
     setMedicines(MOCK_MEDICINES);
     setLastSyncedAt(new Date());
+    return { ok: true };
   };
 
   return (
@@ -722,6 +907,9 @@ export function UksDataProvider({ children }: { children: React.ReactNode }) {
         selfReports,
         medicines,
         lastSyncedAt,
+        syncStatus,
+        realtimeConnected,
+        syncError,
         addStudent,
         updateStudent,
         deleteStudent,

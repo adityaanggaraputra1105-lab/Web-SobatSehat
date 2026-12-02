@@ -134,7 +134,7 @@ export default function AccountManagementPanel() {
     }
 
     if (result.account.role === 'siswa') {
-      ensureStudentForAccount({
+      await ensureStudentForAccount({
         nis: result.account.username,
         fullName: result.account.fullName,
         phone: result.account.phone,

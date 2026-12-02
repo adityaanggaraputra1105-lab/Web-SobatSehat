@@ -162,7 +162,7 @@ export default function StudentHealthDatabasePanel() {
     setIsFormOpen(true);
   };
 
-  const handleSaveStudent = (e: React.FormEvent) => {
+  const handleSaveStudent = async (e: React.FormEvent) => {
     e.preventDefault();
     const allergies = formData.allergiesText
       .split(',')
@@ -194,14 +194,14 @@ export default function StudentHealthDatabasePanel() {
     };
 
     if (editingStudent) {
-      const res = updateStudent(editingStudent.id, payload);
+      const res = await updateStudent(editingStudent.id, payload);
       if (!res.ok) {
         showToast(res.error || 'Gagal memperbarui data siswa', 'error');
         return;
       }
       showToast('Data kesehatan siswa berhasil diperbarui');
     } else {
-      const res = addStudent(payload);
+      const res = await addStudent(payload);
       if (!res.ok) {
         showToast(res.error || 'Gagal menambahkan siswa', 'error');
         return;

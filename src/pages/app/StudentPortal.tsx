@@ -54,6 +54,7 @@ export default function StudentPortal() {
   const [selectedComplaint, setSelectedComplaint] = useState('Pusing / Lelah');
   const [description, setDescription] = useState('');
   const [urgency, setUrgency] = useState<SelfReportRequest['urgency']>('ringan');
+  const [submitting, setSubmitting] = useState(false);
   const [highlightedVisitId, setHighlightedVisitId] = useState<string | null>(null);
   const [toast, setToast] = useState<{ message: string; type: ToastType; visible: boolean }>({
     message: '',
@@ -223,41 +224,52 @@ export default function StudentPortal() {
     return tips.slice(0, 3);
   }, [studentProfile, hasAllergies]);
 
-  const handleSubmitComplaint = (e: React.FormEvent) => {
+  const handleSubmitComplaint = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     if (!description.trim()) {
       showToast('Tuliskan sedikit rincian keluhan Anda terlebih dahulu.', 'error');
       return;
     }
 
-    const resolvedNis =
-      studentProfile.nis && studentProfile.nis !== '-'
-        ? studentProfile.nis
-        : account?.nis || account?.username || '-';
+    setSubmitting(true);
+    try {
+      const resolvedNis =
+        studentProfile.nis && studentProfile.nis !== '-'
+          ? studentProfile.nis
+          : account?.nis || account?.username || '-';
 
-    const { visit } = addSelfReport({
-      studentId: studentProfile.id,
-      studentNis: resolvedNis,
-      studentUsername: account?.username || resolvedNis,
-      studentName: studentProfile.fullName,
-      studentClass: studentProfile.className,
-      complaintType: selectedComplaint,
-      description: description.trim(),
-      urgency,
-    });
+      const res = await addSelfReport({
+        studentId: studentProfile.id,
+        studentNis: resolvedNis,
+        studentUsername: account?.username || resolvedNis,
+        studentName: studentProfile.fullName,
+        studentClass: studentProfile.className,
+        complaintType: selectedComplaint,
+        description: description.trim(),
+        urgency,
+      });
 
-    setSelectedComplaint('Pusing / Lelah');
-    setDescription('');
-    setUrgency('ringan');
-    setHighlightedVisitId(visit.id);
-    showToast('Laporan berhasil dikirim dan ditambahkan ke riwayat');
+      if (!res.ok || !res.visit) {
+        showToast(res.error || 'Gagal mengirim laporan ke Supabase.', 'error');
+        return;
+      }
 
-    window.setTimeout(() => {
-      historySectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }, 100);
-    window.setTimeout(() => {
-      setHighlightedVisitId((prev) => (prev === visit.id ? null : prev));
-    }, 3500);
+      setSelectedComplaint('Pusing / Lelah');
+      setDescription('');
+      setUrgency('ringan');
+      setHighlightedVisitId(res.visit.id);
+      showToast('Laporan berhasil dikirim dan ditambahkan ke riwayat');
+
+      window.setTimeout(() => {
+        historySectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 100);
+      window.setTimeout(() => {
+        setHighlightedVisitId((prev) => (prev === res.visit!.id ? null : prev));
+      }, 3500);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -483,9 +495,10 @@ export default function StudentPortal() {
 
             <button
               type="submit"
-              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-6 py-3.5 bg-[#059669] hover:bg-brand-700 text-white rounded-xl font-bold text-sm transition-colors shadow-sm"
+              disabled={submitting}
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-6 py-3.5 bg-[#059669] hover:bg-brand-700 text-white rounded-xl font-bold text-sm transition-colors shadow-sm disabled:opacity-60"
             >
-              <Send size={16} /> Kirim Laporan ke UKS
+              <Send size={16} /> {submitting ? 'Mengirim ke UKS...' : 'Kirim Laporan ke UKS'}
             </button>
           </form>
 

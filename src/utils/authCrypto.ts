@@ -1,4 +1,8 @@
-export const SCHOOL_ACCESS_CODE = 'SANASCHOLA2026';
+export const SCHOOL_ACCESS_CODE = (
+  import.meta.env.VITE_SCHOOL_ACCESS_CODE || 'SANASCHOLA2026'
+)
+  .trim()
+  .toUpperCase();
 
 /**
  * Deterministic SHA-256 hash in pure TypeScript so password verification

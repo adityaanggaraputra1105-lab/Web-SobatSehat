@@ -14,13 +14,16 @@ import {
   X,
   Pill,
   RefreshCw,
+  Wifi,
+  WifiOff,
+  AlertTriangle,
 } from 'lucide-react';
 import { useState } from 'react';
 import Toast, { ToastType } from './Toast';
 
 export default function AppLayout() {
-  const { account, role, signOut, refreshAccounts } = useAuth();
-  const { lastSyncedAt, refreshData } = useUksData();
+  const { account, role, signOut, refreshAccounts, supabaseConfigured } = useAuth();
+  const { lastSyncedAt, syncStatus, syncError, refreshData } = useUksData();
   const location = useLocation();
   const navigate = useNavigate();
 
@@ -33,19 +36,34 @@ export default function AppLayout() {
     visible: false,
   });
 
-  const handleRefresh = () => {
+  const handleRefresh = async () => {
     if (isRefreshing) return;
     setIsRefreshing(true);
-    refreshAccounts();
-    refreshData();
-    setTimeout(() => {
+    try {
+      await refreshAccounts();
+      const res = await refreshData();
+      if (!supabaseConfigured) {
+        setToast({
+          message: 'Konfigurasi Supabase (.env) belum diisi. Atur VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY.',
+          type: 'error',
+          visible: true,
+        });
+      } else if (!res.ok) {
+        setToast({
+          message: res.error || 'Gagal menyinkronkan data dari Supabase.',
+          type: 'error',
+          visible: true,
+        });
+      } else {
+        setToast({
+          message: 'Data berhasil disinkronkan',
+          type: 'success',
+          visible: true,
+        });
+      }
+    } finally {
       setIsRefreshing(false);
-      setToast({
-        message: 'Data berhasil disinkronkan',
-        type: 'success',
-        visible: true,
-      });
-    }, 450);
+    }
   };
 
   const handleLogout = async () => {
@@ -159,6 +177,38 @@ export default function AppLayout() {
           </div>
 
           <div className="flex flex-wrap items-center justify-end gap-2 sm:gap-3 ml-auto">
+            {/* Live Sync Status Badge */}
+            {syncStatus === 'online' ? (
+              <span
+                title="Terhubung ke Supabase Realtime & Auto-Sync 5 detik"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] sm:text-xs font-bold text-[#059669] whitespace-nowrap"
+              >
+                <span className="w-2 h-2 rounded-full bg-[#059669] animate-pulse" />
+                <span>Live Sync • Online</span>
+              </span>
+            ) : syncStatus === 'unconfigured' ? (
+              <span
+                title="VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY belum diisi"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-amber-50 border border-amber-300 text-[11px] sm:text-xs font-bold text-amber-800 whitespace-nowrap"
+              >
+                <AlertTriangle size={13} className="text-amber-600 shrink-0" />
+                <span>Supabase Belum Diatur</span>
+              </span>
+            ) : syncStatus === 'connecting' ? (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-100 border border-slate-200 text-[11px] sm:text-xs font-bold text-slate-600 whitespace-nowrap">
+                <Wifi size={13} className="text-slate-500 animate-pulse" />
+                <span>Menghubungkan...</span>
+              </span>
+            ) : (
+              <span
+                title={syncError || 'Koneksi ke Supabase terganggu'}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-rose-50 border border-rose-200 text-[11px] sm:text-xs font-bold text-rose-700 whitespace-nowrap"
+              >
+                <WifiOff size={13} className="text-rose-600 shrink-0" />
+                <span>Offline · Gagal Sync</span>
+              </span>
+            )}
+
             {/* Smart Refresh & Timestamp */}
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[11px] sm:text-xs font-medium text-slate-500 tabular-nums whitespace-nowrap">
@@ -168,7 +218,7 @@ export default function AppLayout() {
               </span>
               <button
                 type="button"
-                onClick={handleRefresh}
+                onClick={() => void handleRefresh()}
                 disabled={isRefreshing}
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 bg-[#F8FAFC] hover:bg-brand-50 hover:border-brand-200 text-xs font-bold text-[#0F172A] transition-colors whitespace-nowrap"
               >
@@ -200,6 +250,19 @@ export default function AppLayout() {
             </button>
           </div>
         </header>
+
+        {(!supabaseConfigured || syncStatus === 'error') && (
+          <div className="bg-amber-50 border-b border-amber-200 px-4 sm:px-8 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+            <div className="flex items-center gap-2 font-semibold">
+              <AlertTriangle size={15} className="text-amber-600 shrink-0" />
+              <span>
+                {!supabaseConfigured
+                  ? 'Variabel VITE_SUPABASE_URL dan VITE_SUPABASE_ANON_KEY belum dikonfigurasi. Data berjalan sementara di memori hingga Supabase dihubungkan.'
+                  : `Sinkronisasi Supabase terganggu: ${syncError || 'Periksa tabel & koneksi internet Anda.'}`}
+              </span>
+            </div>
+          </div>
+        )}
 
         <main className="flex-1 overflow-y-auto p-3.5 sm:p-6 lg:p-8 overflow-x-hidden">
           <Outlet />
